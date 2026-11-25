@@ -2379,13 +2379,456 @@ document.getElementById('btn-reset').addEventListener('click', () => {
 });
 
 /* ==============================================================
+   LIVE CALL: MAIN-BODY BRANCHES  ("Video check", "Who decides" ...)
+   The branch marks of the main body (A ➡️, B ➡️, B.1 ➡️ ... under a header, before the first
+   objection button) work like on the call page: when he reaches the question, a bottom bar
+   shows one chip per branch (click, or Q W E R T). Picking one takes him to it and folds the
+   paths he did not take down to one grey line each (click a grey line = take that path).
+   Esc / Back undoes the pick. "Show all" opens everything again.
+   It NEVER writes inside #script-content (that is what gets saved): the folding is a separate
+   <style> element in <head> that addresses the lines by their position, and the bar lives
+   outside the script. While the cursor is in the text, nothing is folded (no hidden line can
+   ever be edited or deleted). Reloading the app shows everything open.
+   ============================================================== */
+
+const BODY_COLOR = '#0d9488';
+const BODY_LINE_SEL = 'div,p,h1,h2,h3,h4,h5,h6,li';
+const BODY_SLIDE_RE = /^(?:OPEN SLIDES\s*--\s*)?SLIDE\s+(\d+)$/;
+const BODY_SCREEN_RE = /^\u{1F5A5}️?\s*(CLUB FINDER|BACK TO SLIDES|website|CRM)\s*,?$/u;
+const BODY_STOPSHARE_RE = /^STOP SHARE SCREEN\b/;
+const BODY_NEG_RE = /\b(not|never|don't|do not|dont|no)\b/i;
+
+let bodyGroups = [];          // one per header in the main body that has branch marks under it
+let bodyBarGroup = null;      // the group the bottom bar shows right now
+let bodyBarKey = '';
+let bodyOptionTargets = [];   // what Q / W / E / R / T pick right now
+let bodyUndo = [];            // picks that Esc / Back can undo: { grp, prev, histLen, prevY }
+let bodyStubs = new Map();    // marker line shown as a grey line -> its branch
+let bodyRebuildTimer = null;
+let bodyScrollTimer = null;
+
+// The bar and the two style sheets live OUTSIDE #script-content: never saved.
+const $bodyBar = document.createElement('div');
+$bodyBar.id = 'body-bar';
+$bodyBar.innerHTML = '<div id="body-crumbs"></div><div id="body-options"></div>';
+document.body.appendChild($bodyBar);
+const $bodyCrumbs = document.getElementById('body-crumbs');
+const $bodyOptions = document.getElementById('body-options');
+
+const $bodyLook = document.createElement('style');
+$bodyLook.id = 'body-branch-look';
+$bodyLook.textContent = [
+  '#body-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; display: none; max-height: 30vh; overflow-y: auto;',
+  '  padding: 5px 10px 6px; background: #ffffff; border-top: 4px solid var(--fork-color, #999); box-shadow: 0 -4px 16px rgba(0,0,0,0.08); }',
+  '#body-bar.visible { display: block; }',
+  '#body-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-bottom: 4px; font-size: 12px; color: #666; }',
+  '#body-options { display: flex; flex-wrap: wrap; gap: 6px; }',
+  '#body-bar .body-help { margin-left: auto; font-size: 11px; color: #aaa; white-space: nowrap; }',
+  '#body-bar .fork-opt.body-showall { flex: 0 1 auto; border-color: #cbd5e1; color: #64748b; font-weight: 600; }',
+  '#body-bar .fork-end.body-stop { color: #b91c1c; font-weight: 700; }',
+].join('\n');
+document.head.appendChild($bodyLook);
+
+const $bodyFolds = document.createElement('style');   // rewritten on every pick: the folded lines, by position
+$bodyFolds.id = 'body-branch-folds';
+document.head.appendChild($bodyFolds);
+
+function bodyColor(v) {
+  v = (v || '').trim().toLowerCase();
+  const named = { white: [255, 255, 255], black: [0, 0, 0], yellow: [255, 255, 0] };
+  if (named[v]) return named[v];
+  const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(v);
+  if (!m) return v && v !== 'transparent' && v !== 'initial' && v !== 'inherit' && v !== 'unset' && v !== 'none' ? [1, 1, 1] : null;
+  if (m[4] !== undefined && parseFloat(m[4]) === 0) return null;
+  return [+m[1], +m[2], +m[3]];
+}
+
+// Share of the line's letters under a colour band (read from the line's own inline colours, like the call page's map)
+function bodyTint(el) {
+  let total = 0, amber = 0, tinted = 0;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+    const n = t.nodeValue.replace(/[\s​]+/g, '').length;
+    if (!n) continue;
+    total += n;
+    let col = null;
+    for (let a = t.parentElement; a; a = a.parentElement) {
+      const c = bodyColor(a.style ? a.style.backgroundColor : '');
+      if (c) { col = c; break; }
+      if (a === el) break;
+    }
+    if (col && !(col[0] === 255 && col[1] === 255 && col[2] === 255)) {
+      tinted += n;
+      if (col[0] >= 228 && col[1] >= 200 && col[1] <= 225 && col[2] <= 125) amber += n;
+    }
+  }
+  return { total, amber, tinted };
+}
+
+function bodyWholeInBrackets(t) {
+  if (!(t.startsWith('(') && t.endsWith(')'))) return false;
+  let depth = 0;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === '(') depth++;
+    else if (t[i] === ')') { depth--; if (depth === 0 && i < t.length - 1) return false; }
+  }
+  return depth === 0;
+}
+
+// What a line of the main body is: the same reading as the call page's script map
+function bodyKind(el) {
+  const raw = el.textContent;
+  const t = cleanText(raw);
+  if (!t) return 'empty';
+  if (/^[_\-—–]{5,}$/.test(t)) return 'separator';
+  if (MARKER_RE.test(raw)) return 'marker';
+  if (t.includes('<<') || t.includes('>>')) return 'answer';
+  const tint = bodyTint(el);
+  if (tint.total && tint.amber / tint.total >= 0.85) {
+    return (BODY_SLIDE_RE.test(t) || BODY_SCREEN_RE.test(t) || BODY_STOPSHARE_RE.test(t)) ? 'cue' : 'header';
+  }
+  if (el.classList.contains('section-header')) return 'header';
+  if (tint.total && tint.tinted / tint.total > 0.15) return 'tinted';
+  if (/^Step \d+:/.test(t) || /^Pause \d+ seconds$/.test(t) || t.startsWith('*') || bodyWholeInBrackets(t)) return 'direction';
+  if (/^["“”]/.test(t)) return 'they';
+  return 'say';
+}
+
+function bodyHeaderName(t, isTarget) {
+  let n = cleanText(t).toLowerCase().replace(/[’‘]/g, "'");
+  n = n.replace(isTarget ? /\b(below|above|the|question)\b/g : /\b(the|question)\b/g, ' ');
+  return cleanText(n);
+}
+
+function bodyLabel(node) {
+  return cleanText(node.el.textContent.replace(MARKER_RE, ''));
+}
+
+// Read the groups from the page itself (no map needed). Keeps his current picks when their lines are still there.
+function rebuildBody() {
+  const lines = Array.from($content.querySelectorAll(BODY_LINE_SEL)).filter(el => !el.querySelector(BODY_LINE_SEL));
+  let objStart = lines.length;      // groups exist only BEFORE the first objection anchor
+  $content.querySelectorAll('[id^="objection-"]').forEach(a => {
+    let i = lines.findIndex(l => l === a || l.contains(a));
+    if (i === -1) i = lines.findIndex(l => a.contains(l));
+    if (i !== -1 && i < objStart) objStart = i;
+  });
+  const kinds = [];
+  for (let i = 0; i < objStart; i++) kinds.push(bodyKind(lines[i]));
+  const headers = [];
+  kinds.forEach((k, i) => { if (k === 'header') headers.push(i); });
+
+  const old = bodyGroups;
+  const groups = [];
+  headers.forEach((hi, h) => {
+    const end = h + 1 < headers.length ? headers[h + 1] : objStart;
+    const grp = { el: lines[hi], title: cleanText(lines[hi].textContent), line: hi, end, endEl: lines[end] || null,
+      triggerEl: lines[hi], nodes: [], top: [], chosen: null };
+    for (let i = hi + 1; i < end; i++) {
+      if (kinds[i] !== 'marker') continue;
+      const name = lines[i].textContent.match(MARKER_RE)[1];
+      grp.nodes.push({ body: true, group: grp, name, el: lines[i], line: i, level: name.split('.').length,
+        parent: null, children: [], exits: [], stop: false });
+    }
+    if (!grp.nodes.length) return;
+    for (let i = hi - 1; i >= Math.max(hi - 7, 0); i--) {          // the question just above the header
+      if (kinds[i] === 'say') { grp.triggerEl = lines[i]; break; }
+    }
+    grp.nodes.forEach((n, k) => {
+      const parentName = n.name.split('.').slice(0, -1).join('.');
+      if (parentName) {
+        for (let p = k - 1; p >= 0; p--) if (grp.nodes[p].name === parentName) { n.parent = grp.nodes[p]; break; }
+      }
+      if (n.parent) n.parent.children.push(n); else grp.top.push(n);
+      const next = grp.nodes.slice(k + 1).find(o => o.level <= n.level);
+      n.subEnd = next ? next.line : end;
+      n.endEl = lines[n.subEnd] || null;
+      n.ownEnd = grp.nodes[k + 1] ? grp.nodes[k + 1].line : end;
+    });
+    groups.push(grp);
+  });
+
+  // where each branch sends him: "(go to <header>)", "→ ... Button", "do not show the offer or the price"
+  groups.forEach(grp => grp.nodes.forEach(n => {
+    for (let i = n.line + 1; i < n.ownEnd; i++) {
+      if (kinds[i] !== 'direction') continue;
+      const t = cleanText(lines[i].textContent);
+      for (const m of t.matchAll(/\(go to ([^()]+?)\)/gi)) {
+        const want = bodyHeaderName(m[1], true);
+        const hits = headers.filter(x => want && bodyHeaderName(lines[x].textContent, false) === want);
+        if (hits.length === 1) n.exits.push({ kind: 'goto', el: lines[hits[0]], text: cleanText(lines[hits[0]].textContent) });
+      }
+      if (/button/i.test(t)) {
+        state.objections.forEach(obj => {
+          const m = t.match(refRegex(obj));
+          if (m && !BODY_NEG_RE.test(t.slice(0, m.index))) n.exits.push({ kind: 'button', obj });
+        });
+      }
+      if (/do not show the offer or the price/i.test(t)) n.stop = true;
+    }
+  }));
+
+  // keep his picks (same header line, same branch line) and the Back steps that undo them
+  const same = (g) => groups.find(x => x.el === g.el) || null;
+  const sameNode = (grp, n) => n ? (grp.nodes.find(x => x.el === n.el && x.name === n.name) || undefined) : null;
+  old.forEach(g => {
+    const ng = same(g);
+    if (ng && g.chosen) ng.chosen = sameNode(ng, g.chosen) || null;
+  });
+  bodyUndo = bodyUndo.map(u => {
+    const ng = same(u.grp);
+    const prev = ng ? sameNode(ng, u.prev) : undefined;
+    return ng && prev !== undefined ? Object.assign({}, u, { grp: ng, prev }) : null;
+  }).filter(Boolean);
+  bodyGroups = groups;
+  bodyBarKey = '';
+  paintFolds();
+  renderBodyBar(true);
+}
+
+// Write the folds as CSS rules on line POSITIONS (#script-content > :nth-child(n)). Exact, or nothing for that group.
+function paintFolds() {
+  bodyStubs = new Map();
+  const pos = new Map();
+  Array.prototype.forEach.call($content.children, (el, i) => pos.set(el, i + 1));
+  const hide = [], stub = [], chosen = [];
+  bodyGroups.forEach(g => {
+    if (!g.chosen) return;
+    const h = [], s = [], c = [], st = [];
+    let ok = true;
+    for (let p = g.chosen; p && ok; p = p.parent) {
+      const sibs = p.parent ? p.parent.children : g.top;
+      sibs.forEach(o => {
+        if (o === p) return;
+        const a = pos.get(o.el), b = o.endEl ? pos.get(o.endEl) : undefined;
+        if (!a || !b || b <= a) { ok = false; return; }
+        s.push(a);
+        st.push(o);
+        if (b - 1 >= a + 1) h.push([a + 1, b - 1]);
+      });
+      if (!pos.get(p.el)) ok = false; else c.push(pos.get(p.el));
+    }
+    if (!ok) return;                     // a line moved into a box: fold nothing here (the chips still work)
+    hide.push(...h); stub.push(...s); chosen.push(...c);
+    st.forEach(o => bodyStubs.set(o.el, o));
+  });
+  const at = (n) => '#script-content > :nth-child(' + n + ')';
+  const rules = [];
+  if (hide.length) rules.push(hide.map(([a, b]) => '#script-content > :nth-child(n+' + a + '):nth-child(-n+' + b + ')').join(',\n') +
+    ' { display: none !important; }');
+  if (stub.length) {
+    rules.push(stub.map(at).join(', ') + ' { font-size: 13px !important; line-height: 1.5 !important; color: #94a3b8 !important;' +
+      ' margin: 2px 0; padding: 2px 8px; border-radius: 6px; background: #f8fafc; border: 1px dashed #cbd5e1;' +
+      ' white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }');
+    rules.push(stub.map(n => at(n) + ' *').join(', ') + ' { font-size: 13px !important; color: #94a3b8 !important;' +
+      ' text-decoration: none !important; font-weight: 600 !important; background: none !important; }');
+    rules.push(stub.map(n => at(n) + '::after').join(', ') + " { content: '  \\00B7  not taken \\00B7  click to open'; font-weight: 500; }");
+  }
+  if (chosen.length) rules.push(chosen.map(at).join(', ') + ' { box-shadow: inset 5px 0 0 ' + BODY_COLOR + '; padding-left: 10px; border-radius: 3px; }');
+  const css = rules.join('\n');
+  if ($bodyFolds.textContent !== css) $bodyFolds.textContent = css;
+}
+
+// keep one element at the same height on screen while the page changes around it
+function bodyHoldStill(el, fn) {
+  const before = el && el.isConnected && el.getBoundingClientRect().height > 0 ? el.getBoundingClientRect().top : null;
+  fn();
+  if (before == null) return;
+  const d = el.getBoundingClientRect().top - before;
+  if (Math.abs(d) > 0.25) window.scrollBy({ top: d, left: 0, behavior: 'instant' });
+}
+
+function bodyAnyFold() { return bodyGroups.some(g => g.chosen); }
+
+// Pick a branch from the bar or a key: take him there; Esc / Back undoes it.
+function bodyPick(node) {
+  const g = node.group;
+  bodyUndo.push({ grp: g, prev: g.chosen, histLen: state.scrollHistory.length + 1, prevY: window.scrollY });
+  g.chosen = node;
+  paintFolds();
+  scrollToElement(node.el);           // the app's own instant jump (it also remembers the place for Back)
+  renderBodyBar(true);
+}
+
+// A change that is not a Back step (grey line, Show all, cursor in the text): its group's Back steps stop undoing
+function bodySet(g, node, holdEl) {
+  bodyUndo = bodyUndo.filter(u => u.grp !== g);
+  bodyHoldStill(holdEl, () => { g.chosen = node; paintFolds(); });
+  refreshForksNow();
+  renderBodyBar(true);
+}
+
+function bodyReadingLine() {
+  const top = document.getElementById('nav-bar').getBoundingClientRect().bottom;
+  return forkLines.find(l => { const r = l.getBoundingClientRect(); return r.height > 0 && r.bottom > top + 1; }) || null;
+}
+
+function bodyUnfoldAll(holdEl) {
+  if (!bodyAnyFold()) return;
+  bodyUndo = [];
+  bodyHoldStill(holdEl || bodyReadingLine(), () => { bodyGroups.forEach(g => { g.chosen = null; }); paintFolds(); });
+  refreshForksNow();
+  renderBodyBar(true);
+}
+
+// After the app's Back (button or Esc): undo the picks whose Back step was just used, and land where he was
+function bodySyncBack() {
+  let restoreY = null;
+  while (bodyUndo.length && state.scrollHistory.length < bodyUndo[bodyUndo.length - 1].histLen) {
+    const u = bodyUndo.pop();
+    u.grp.chosen = u.prev;
+    restoreY = u.prevY;
+  }
+  if (restoreY === null) return;
+  paintFolds();
+  window.scrollTo({ top: restoreY, behavior: 'instant' });
+  refreshForksNow();
+  renderBodyBar(true);
+}
+
+// The group whose question he has reached (upper part of the window) and has not left yet (the call page's rule)
+function activeBodyGroup() {
+  const top = document.getElementById('nav-bar').getBoundingClientRect().bottom;
+  const band = top + (window.innerHeight - top) * 0.62;
+  for (const g of bodyGroups) {
+    if (!g.el.isConnected) continue;
+    const t = g.triggerEl.getBoundingClientRect().top;
+    const endTop = g.endEl && g.endEl.isConnected ? g.endEl.getBoundingClientRect().top : Infinity;
+    if (t <= band && endTop > top + 24) return g;
+  }
+  return null;
+}
+
+function renderBodyBar(force) {
+  const g = forkCurrent.section ? null : activeBodyGroup();      // an objection button owns the bottom
+  const key = g ? g.line + '|' + (g.chosen ? g.chosen.name : '') : '';
+  if (!force && key === bodyBarKey) return;
+  bodyBarKey = key;
+  bodyBarGroup = g;
+  bodyOptionTargets = [];
+  $bodyCrumbs.innerHTML = '';
+  $bodyOptions.innerHTML = '';
+  if (!g) { $bodyBar.classList.remove('visible'); return; }
+  $bodyBar.style.setProperty('--fork-color', BODY_COLOR);
+
+  const head = document.createElement('button');
+  head.className = 'fork-crumb' + (g.chosen ? '' : ' current');
+  head.textContent = g.title;
+  head.title = 'Back to the start of this part';
+  head.addEventListener('click', () => { scrollToElement(g.el); head.blur(); });
+  $bodyCrumbs.appendChild(head);
+  const path = [];
+  for (let n = g.chosen; n; n = n.parent) path.unshift(n);
+  path.forEach(n => {
+    const sep = document.createElement('span');
+    sep.className = 'fork-sep';
+    sep.textContent = '›';
+    $bodyCrumbs.appendChild(sep);
+    const c = document.createElement('button');
+    c.className = 'fork-crumb' + (n === g.chosen ? ' current' : '');
+    c.textContent = n.name;
+    c.title = bodyLabel(n);
+    c.addEventListener('click', () => { bodyPick(n); c.blur(); });
+    $bodyCrumbs.appendChild(c);
+  });
+  const help = document.createElement('span');
+  help.className = 'body-help';
+  help.textContent = g.chosen ? 'Esc = back' : 'click, or press the key';
+  $bodyCrumbs.appendChild(help);
+
+  const choices = g.chosen ? g.chosen.children : g.top;
+  choices.forEach((c, i) => {
+    if (OPTION_KEYS[i]) bodyOptionTargets.push(c);
+    $bodyOptions.appendChild(makeChip({ key: OPTION_KEYS[i] ? OPTION_KEYS[i].toUpperCase() : '', name: c.name, label: bodyLabel(c), onClick: () => bodyPick(c) }));
+  });
+  if (g.chosen) {
+    g.chosen.exits.forEach(ex => {
+      if (ex.kind === 'goto' && ex.el.isConnected) {
+        $bodyOptions.appendChild(makeChip({ label: '→ ' + ex.text, className: 'ref', color: BODY_COLOR, onClick: () => scrollToElement(ex.el) }));
+      }
+      if (ex.kind === 'button') {
+        const idx = state.objections.indexOf(ex.obj);
+        if (idx === -1) return;
+        $bodyOptions.appendChild(makeChip({ key: String(idx + 1), label: '→ ' + (ex.obj.emoji || '') + ' ' + ex.obj.label, className: 'ref', color: ex.obj.color,
+          onClick: () => jumpToObjection(ex.obj.id) }));
+      }
+    });
+    if (g.chosen.stop) {
+      const stop = document.createElement('span');
+      stop.className = 'fork-end body-stop';
+      stop.textContent = 'Stop here: book all 3. No offer and no price today.';
+      $bodyOptions.appendChild(stop);
+    }
+    $bodyOptions.appendChild(makeChip({ label: 'Show all', className: 'body-showall', onClick: () => bodySet(g, null, g.chosen ? g.chosen.el : g.el) }));
+  }
+  $bodyBar.classList.add('visible');
+}
+
+function bodyLineOf(target) {
+  for (let n = target; n && n !== $content; n = n.parentElement) {
+    if (n.nodeType === 1 && n.parentElement === $content) return n;
+  }
+  return null;
+}
+
+// A click on a grey line takes that path (no cursor goes into the text). Any other click into the text opens everything.
+$content.addEventListener('mousedown', (e) => {
+  if (!bodyAnyFold()) return;
+  const line = bodyLineOf(e.target);
+  const s = line && bodyStubs.get(line);
+  if (s && e.button === 0) {
+    e.preventDefault();
+    bodySet(s.group, s, line);
+    return;
+  }
+  bodyUnfoldAll(line);
+});
+$content.addEventListener('focusin', () => bodyUnfoldAll());            // keyboard way into the text
+$content.addEventListener('beforeinput', () => bodyUnfoldAll(), true);   // last guard: never edit next to a hidden line
+$content.addEventListener('paste', () => bodyUnfoldAll(), true);
+$content.addEventListener('mouseover', (e) => {
+  const line = bodyLineOf(e.target);
+  if (line && bodyStubs.has(line)) $content.style.cursor = 'pointer';
+});
+
+document.addEventListener('keydown', (e) => {
+  bodySyncBack();                                    // Esc may have just gone back
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') { bodyUnfoldAll(); return; }   // find in page sees everything
+  if (e.defaultPrevented) return;
+  const tag = e.target.tagName;
+  if (e.target.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const i = OPTION_KEYS.indexOf(e.key.toLowerCase());
+  if (i !== -1 && bodyBarGroup && bodyOptionTargets[i]) {
+    e.preventDefault();
+    bodyPick(bodyOptionTargets[i]);
+  }
+});
+$backBtn.addEventListener('click', () => bodySyncBack());
+
+window.addEventListener('scroll', () => {
+  if (bodyScrollTimer) return;
+  bodyScrollTimer = setTimeout(() => { bodyScrollTimer = null; bodySyncBack(); renderBodyBar(false); }, 70);
+}, { passive: true });
+window.addEventListener('resize', () => renderBodyBar(true));
+setInterval(() => { bodySyncBack(); renderBodyBar(false); }, 500);   // safety net: never depends on a scroll event
+
+// Any change of the script (typing, import, a new button): keep the folds on their lines now, read the groups again soon
+new MutationObserver(() => {
+  if (bodyAnyFold()) paintFolds();
+  clearTimeout(bodyRebuildTimer);
+  bodyRebuildTimer = setTimeout(rebuildBody, 400);
+}).observe($content, { childList: true, subtree: true, characterData: true });
+
+/* ==============================================================
    INITIALIZE
    ============================================ */
 
 async function init() {
   await loadState();
   renderNavButtons();
-  
+  rebuildBody();        // main-body branches (Video check, Who decides ...): read once the script is on the page
+
   // Recalculate scroll padding based on actual nav height
   const updateScrollPadding = () => {
     const navH = document.getElementById('nav-bar').offsetHeight;
