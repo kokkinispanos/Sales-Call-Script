@@ -1024,7 +1024,7 @@ body.is-typing #typing-pill { display: inline; }
 <script src="script_var.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, getDocFromServer, setDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.9.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyAZtTmfT-I3T-UQEnpO89xjnO-hh3mf9-c",
@@ -1112,17 +1112,24 @@ async function loadState() {
       const docSnap = await getDoc(docRef);
       if (docSnap.exists()) {
         saved = docSnap.data();
+        known = versionOf(saved);                     // SAVE GUARD: the version this window holds
+        keepLocal(saved, known);                      // the local copy = this script AND its version, together
         console.log("Loaded data from Firebase.");
+      } else {
+        known = { rev: null, savedAt: null };
       }
     } catch (firebaseErr) {
       console.warn("Failed to load from Firebase, checking local storage:", firebaseErr);
     }
-    
+
     // 2. Fallback to localStorage if Firebase is empty or failed
     if (!saved) {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         saved = JSON.parse(raw);
+        // SAVE GUARD: offline start = the version stored WITH this very copy (none stored = saves stay blocked until
+        // an online reload), never the copy's own time
+        known = (saved && saved.base && typeof saved.base === 'object') ? versionOf(saved.base) : undefined;
         console.log("Loaded fallback data from local storage.");
       }
     }
@@ -1143,32 +1150,180 @@ async function loadState() {
     $content.innerHTML = DEFAULT_SCRIPT_CONTENT;
   }
   applySettings();
+  loadedOnce = true;               // SAVE GUARD: no save before the script is on the page
 }
 
-async function saveState() {
+/* --------------------------------------------------------------
+   SAVE GUARD (2026-11-26): an old window never overwrites a newer
+   saved script. Every save writes a new random "rev" (and savedAt).
+   This window remembers the version (rev + savedAt) of the script it
+   loaded or last saved. A save checks, inside one Firestore
+   transaction, that the saved script is still that version; if not
+   (another window, another device, a script fix), NOTHING is
+   written, a red line under the top bar says "reload", and this
+   window's unsaved copy is kept in local storage.
+   Codex review fixes: checks run in the same queue as saves and read
+   the server (no cache); no save before the script is loaded; an
+   offline start uses the last version this browser really saved;
+   unsaved copies are kept BEFORE any wait and before a reload; a
+   retried save that already landed counts as saved; the line sits
+   inside the top bar (it never covers the timer or the buttons).
+   -------------------------------------------------------------- */
+let known;                        // { rev, savedAt } of the script this window holds; undefined = unknown
+let loadedOnce = false;
+let staleTab = false;
+let saveChain = Promise.resolve();
+
+function versionOf(d) { return { rev: (d && d.rev) || null, savedAt: (d && d.savedAt) || null }; }
+function sameVersion(a, b) { return !!a && !!b && a.rev === b.rev && a.savedAt === b.savedAt; }
+function keepLocal(data, base) {
+  // the local fallback copy ALWAYS carries the version it is based on, in the same record (Codex round 2: a copy and
+  // a version stored apart could be paired wrongly after an online load + an offline restart)
   try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ objections: data.objections, settings: data.settings,
+      scriptContent: data.scriptContent, savedAt: data.savedAt || null, rev: data.rev || null, base: base || null }));
+  } catch (e) {}
+}
+// every window has its OWN recovery slots (Codex round 3: a shared slot let one window's save erase another's copy)
+const TAB_ID = newRev();
+const PENDING_KEY = STORAGE_KEY + '-pending-' + TAB_ID;
+const UNSAVED_KEY = STORAGE_KEY + '-unsaved-old-window-' + TAB_ID;
+let reqSeq = 0;                   // every save request is numbered; its copy is kept AT ONCE (before any queue wait)
+function keepPending() {
+  reqSeq += 1;
+  try { localStorage.setItem(PENDING_KEY, JSON.stringify(Object.assign({ seq: reqSeq, at: new Date().toISOString() }, currentData()))); } catch (e) {}
+  return reqSeq;
+}
+function clearPending(upTo) {
+  // only this window's slot, and only when no NEWER request was made since
+  try {
+    const p = JSON.parse(localStorage.getItem(PENDING_KEY) || 'null');
+    if (!p || (p.seq || 0) <= upTo) localStorage.removeItem(PENDING_KEY);
+  } catch (e) {}
+}
+(function dropOldRecoveryCopies() {
+  // recovery copies left by windows closed in the middle of a save: kept 14 days, then removed (storage stays small)
+  try {
+    const limit = Date.now() - 14 * 24 * 3600 * 1000;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (!k || !(k.indexOf(STORAGE_KEY + '-pending-') === 0 || k.indexOf(STORAGE_KEY + '-unsaved-old-window-') === 0)) continue;
+      let at = 0;
+      try { const r = JSON.parse(localStorage.getItem(k) || 'null'); at = Date.parse((r && (r.at || r.keptAt)) || '') || 0; } catch (e) {}
+      if (at && at < limit) localStorage.removeItem(k);
+    }
+  } catch (e) {}
+})();
+function newRev() {
+  try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+function currentData() {
+  return { objections: state.objections, settings: state.settings, scriptContent: $content.innerHTML };
+}
+function keepUnsaved(data) {
+  try {
+    localStorage.setItem(UNSAVED_KEY,
+      JSON.stringify(Object.assign({ keptAt: new Date().toISOString() }, data || currentData())));
+  } catch (e) {}
+}
+
+function showStaleBar() {
+  if (!staleTab) keepUnsaved();          // also what he typed in the last moment (not saved yet)
+  staleTab = true;
+  clearTimeout(autosaveTimer);
+  $saveStatus.textContent = 'NOT saved: old window';
+  $saveStatus.className = 'error';
+  const had = document.getElementById('stale-bar');
+  if (had) { had.style.display = 'flex'; return; }
+  const bar = document.createElement('div');
+  bar.id = 'stale-bar';
+  bar.setAttribute('role', 'alert');
+  bar.style.cssText = 'display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;margin:6px -4px 0;' +
+    'background:#b91c1c;color:#fff;border-radius:8px;padding:5px 10px;font:600 13px/1.3 system-ui,sans-serif';
+  const txt = document.createElement('span');
+  txt.textContent = 'OLD copy of your script in this window: a newer one was saved elsewhere. Nothing here is saved.';
+  const mk = (label, fn) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.style.cssText = 'background:#fff;color:#b91c1c;border:0;border-radius:6px;padding:3px 10px;font:700 13px system-ui,sans-serif;cursor:pointer';
+    b.addEventListener('click', fn);
+    return b;
+  };
+  bar.appendChild(txt);
+  bar.appendChild(mk('Reload', () => { keepUnsaved(); location.reload(); }));
+  bar.appendChild(mk('Hide', () => { bar.style.display = 'none'; }));   // saving stays blocked; the status says so
+  (document.getElementById('nav-bar') || document.body).appendChild(bar);
+}
+
+async function checkStillNewestNow() {
+  if (staleTab || !loadedOnce || known === undefined) return;
+  try {
+    const snap = await getDocFromServer(doc(db, "scripts", "main"));
+    if (snap.exists() && !sameVersion(versionOf(snap.data()), known)) showStaleBar();
+  } catch (e) { /* offline: the save itself will check */ }
+}
+function checkStillNewest() {
+  // a look when he comes back to this window (warn BEFORE he presses anything); in the save queue, so it never
+  // races this window's own save
+  saveChain = saveChain.then(checkStillNewestNow, checkStillNewestNow);
+  return saveChain;
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkStillNewest(); });
+window.addEventListener('focus', () => { checkStillNewest(); });
+
+function saveState() {
+  // saves (and checks) run one after the other: two at once would see each other as "newer"
+  if (loadedOnce && !staleTab) keepPending();     // his copy is kept NOW, before the save waits in the queue
+  saveChain = saveChain.then(saveStateNow, saveStateNow);
+  return saveChain;
+}
+
+async function saveStateNow() {
+  try {
+    if (!loadedOnce) return;                       // never write before the script is loaded
+    const mySeq = reqSeq;                          // every request up to here is inside this save's data
+    const data = Object.assign(currentData(), { savedAt: new Date().toISOString(), rev: newRev() });
+
+    if (staleTab) {
+      keepUnsaved(data);                           // never again from this window: keep its copy aside, write nothing
+      showStaleBar();
+      return;
+    }
     $saveStatus.textContent = 'Saving...';
     $saveStatus.className = 'saving';
-    
-    const data = {
-      objections: state.objections,
-      settings: state.settings,
-      scriptContent: $content.innerHTML,
-      savedAt: new Date().toISOString(),
-    };
-    
-    // Save to localStorage as backup
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    
-    // Save to Firebase
+
+    // Save to Firebase, only if the saved script is still the one this window holds
     try {
-      await setDoc(doc(db, "scripts", "main"), data);
+      const ref = doc(db, "scripts", "main");
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        const remote = snap.exists() ? versionOf(snap.data()) : null;
+        if (remote && sameVersion(remote, versionOf(data))) return;   // a retry of THIS save that already landed
+        if (remote && !sameVersion(remote, known)) {
+          const err = new Error('A newer script was saved somewhere else');
+          err.code = 'stale-window';
+          throw err;
+        }
+        tx.set(ref, data);
+      });
+      known = versionOf(data);
+      keepLocal(data, known);                                    // backup of what was really saved, with its version
+      clearPending(mySeq);
       $saveStatus.textContent = 'Saved ✓';
       $saveStatus.className = 'saved';
     } catch (firebaseErr) {
+      if (firebaseErr && firebaseErr.code === 'stale-window') {
+        console.warn('Save blocked: this window holds an old copy of the script.');
+        keepUnsaved(data);
+        showStaleBar();
+        return;
+      }
       console.error('Firebase Save error:', firebaseErr);
+      keepLocal(data, known);                    // offline: keep it locally as before, WITH this window's own version
       $saveStatus.textContent = 'Local save only';
-      $saveStatus.className = 'error'; 
+      $saveStatus.className = 'error';
     }
   } catch (e) {
     console.error('Save error:', e);
